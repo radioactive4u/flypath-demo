@@ -1,0 +1,5 @@
+# Runner for tests/. numpy, pyproj, and shapely are what flight_check.py imports.
+pytest
+numpy
+pyproj
+shapely

@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Cesium splat check</title>
+<!--
+  Minimal CesiumJS 1.147.0 check for the same tileset folder splat/viewer.html
+  opens with ?tileset=. Cesium 1.135+ reads KHR_gaussian_splatting together
+  with KHR_gaussian_splatting_compression_spz_2. No Ion token is required:
+  imagery and world terrain stay off, and the globe is a plain WGS84 ellipsoid.
+
+  python3 splat/serve_rad.py --directory splat
+  http://127.0.0.1:8767/cesium-check.html?tileset=tiles/tileset.json
+
+  The height in the tileset root transform is ellipsoidal. See
+  docs/research/splat-3dtiles-packaging.md.
+-->
+<script>
+  window.CESIUM_BASE_URL = "https://cdn.jsdelivr.net/npm/cesium@1.147.0/Build/Cesium/";
+</script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.147.0/Build/Cesium/Widgets/widgets.css">
+<style>
+  html, body { height: 100%; margin: 0; background: #0b1020; }
+  #cesium { position: absolute; inset: 0; }
+  #status {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    z-index: 10;
+    max-width: min(720px, calc(100% - 24px));
+    padding: 8px 10px;
+    background: #fffdf8;
+    border: 1px solid #d7d1c6;
+    border-radius: 4px;
+    font: 13px/1.4 "Segoe UI", Calibri, sans-serif;
+    color: #1c2430;
+  }
+  #status.error { color: #8d2b2b; }
+  .cesium-viewer-bottom { display: none; }
+</style>
+</head>
+<body>
+<div id="cesium"></div>
+<div id="status">Loading Cesium…</div>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.147.0/Build/Cesium/Cesium.js"></script>
+<script>
+const CESIUM_VERSION = "1.147.0";
+const params = new URLSearchParams(location.search);
+const statusEl = document.getElementById("status");
+
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("error", !!isError);
+  document.body.dataset.state = isError ? "error" : "ready";
+  document.title = isError ? "Cesium splat check — error" : "Cesium splat check — " + text;
+}
+
+window.addEventListener("error", (event) => {
+  setStatus(String(event.message || event.error || "error"), true);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  const reason = event.reason;
+  setStatus(reason && reason.message ? reason.message : String(reason), true);
+});
+
+function formatCarto(carto) {
+  const lat = Cesium.Math.toDegrees(carto.latitude);
+  const lon = Cesium.Math.toDegrees(carto.longitude);
+  return {
+    text: "lat " + lat.toFixed(5) + " lon " + lon.toFixed(5) + " h " + carto.height.toFixed(2) + " m",
+    lat: lat,
+    lon: lon,
+    h: carto.height,
+  };
+}
+
+function anchorCarto(tileset) {
+  const tile = tileset.root;
+  if (!tile || !tile.transform) return null;
+  const translation = Cesium.Matrix4.getTranslation(tile.transform, new Cesium.Cartesian3());
+  if (Cesium.Cartesian3.magnitude(translation) < 1000) return null;
+  return Cesium.Cartographic.fromCartesian(translation);
+}
+
+async function main() {
+  // Ion imagery and world terrain both need a token. Leave them off.
+  const viewer = new Cesium.Viewer("cesium", {
+    animation: false,
+    timeline: false,
+    baseLayerPicker: false,
+    baseLayer: false,
+    geocoder: false,
+    homeButton: false,
+    sceneModePicker: false,
+    navigationHelpButton: false,
+    infoBox: false,
+    selectionIndicator: false,
+    fullscreenButton: false,
+    terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+    skyAtmosphere: false,
+  });
+  viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString("#243140");
+  viewer.scene.backgroundColor = Cesium.Color.fromCssColorString("#0b1020");
+  document.body.dataset.cesium = CESIUM_VERSION;
+  document.body.dataset.ion = "off";
+
+  const tilesetParam = params.get("tileset");
+  if (!tilesetParam) {
+    setStatus("Pass ?tileset= with a tileset.json URL. Ion imagery and terrain are off.", false);
+    return;
+  }
+
+  const url = new URL(tilesetParam, location.href).href;
+  setStatus("Loading " + url + " …");
+  const tileset = await Cesium.Cesium3DTileset.fromUrl(url);
+  let failed = null;
+  tileset.tileFailed.addEventListener((error) => {
+    const message = (error && error.message) ? error.message : String(error);
+    const where = error && error.url ? " · " + error.url : "";
+    failed = message + where;
+    setStatus(failed, true);
+  });
+  viewer.scene.primitives.add(tileset);
+
+  const radius = Math.max(tileset.boundingSphere.radius, 0.25);
+  const flew = await viewer.flyTo(tileset, {
+    duration: 0,
+    offset: new Cesium.HeadingPitchRange(
+      Cesium.Math.toRadians(35),
+      Cesium.Math.toRadians(-28),
+      radius * 4,
+    ),
+  });
+  if (!flew) {
+    throw new Error("Cesium flyTo did not frame the tileset");
+  }
+
+  // tilesLoaded can be true before the first content request is issued.
+  // Count tiles whose content.ready is set, and sum Gaussian splat points.
+  const deadline = performance.now() + 45000;
+  let survey = surveyTiles(tileset.root);
+  while ((survey.ready === 0 || !tileset.tilesLoaded) && performance.now() < deadline) {
+    if (failed) throw new Error(failed);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    survey = surveyTiles(tileset.root);
+  }
+  if (failed) throw new Error(failed);
+  if (survey.ready === 0) {
+    throw new Error("Timed out waiting for Cesium tile content");
+  }
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+  const anchor = anchorCarto(tileset);
+  const bounds = Cesium.Cartographic.fromCartesian(tileset.boundingSphere.center);
+  const anchorText = anchor ? formatCarto(anchor) : null;
+  const boundsText = formatCarto(bounds);
+  const placement = anchor ? "ecef" : "local";
+  document.body.dataset.placement = placement;
+  document.body.dataset.radius = radius.toFixed(3);
+  if (anchorText) {
+    document.body.dataset.lat = anchorText.lat.toFixed(5);
+    document.body.dataset.lon = anchorText.lon.toFixed(5);
+    document.body.dataset.h = anchorText.h.toFixed(2);
+  } else {
+    document.body.dataset.lat = boundsText.lat.toFixed(5);
+    document.body.dataset.lon = boundsText.lon.toFixed(5);
+    document.body.dataset.h = boundsText.h.toFixed(2);
+  }
+  const anchorLabel = anchorText ? anchorText.text : "no root translation";
+  setStatus(
+    "Cesium " + CESIUM_VERSION +
+    " · anchor " + anchorLabel +
+    " · bounds " + boundsText.text +
+    " · content ready " + survey.ready +
+    " · splats " + survey.splats.toLocaleString() +
+    " · tilesLoaded " + tileset.tilesLoaded +
+    " · " + placement,
+  );
+  document.body.dataset.tiles = String(survey.ready);
+  document.body.dataset.splats = String(survey.splats);
+  document.body.dataset.state = "loaded";
+}
+
+function surveyTiles(root) {
+  const acc = { tiles: 0, ready: 0, splats: 0 };
+  const stack = [];
+  if (root) stack.push(root);
+  while (stack.length) {
+    const tile = stack.pop();
+    acc.tiles += 1;
+    const content = tile.content;
+    if (content && content.ready) {
+      acc.ready += 1;
+      const points = content.pointsLength;
+      if (typeof points === "number" && points > 0) acc.splats += points;
+    }
+    const children = tile.children;
+    if (children) {
+      for (let i = 0; i < children.length; i += 1) stack.push(children[i]);
+    }
+  }
+  return acc;
+}
+
+main().catch((error) => {
+  setStatus(error && error.message ? error.message : String(error), true);
+});
+</script>
+</body>
+</html>
