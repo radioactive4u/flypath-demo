@@ -1,0 +1,14 @@
+# Generated or downloaded splat payloads. Fetch samples at runtime.
+*.ply
+*.spz
+*.rad
+*.radc
+*.splat
+*.sog
+
+# 3D Tiles converter output and local test tilesets. Do not commit these.
+*.glb
+*.gltf
+tileset.json
+build_summary.json
+testdata-3dtiles/

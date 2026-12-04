@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Field book</title>
+<style>
+  :root {
+    --ink: #1c2430;
+    --muted: #5c6775;
+    --line: #d7d1c6;
+    --paper: #f3efe4;
+    --panel: #fffdf8;
+    --green: #0f6e56;
+    --green-ink: #08382c;
+    --warn: #8a4b08;
+    --warn-bg: #f8ecd8;
+    --bad: #8d2b2b;
+    --bad-bg: #f8e6e6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 16px/1.4 "Segoe UI", Calibri, sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+  }
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 12px 16px;
+  }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+  main { max-width: 980px; margin: 0 auto; padding: 14px 14px 48px; }
+  h2 { font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 22px 0 8px; }
+  button, .ghost {
+    font: inherit;
+    padding: 10px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--green);
+    background: var(--green);
+    color: white;
+    cursor: pointer;
+  }
+  button.secondary, .ghost { background: white; color: var(--green-ink); }
+  button.warn { background: var(--warn); border-color: var(--warn); }
+  button:disabled { opacity: .45; cursor: default; }
+  .banner, .note, .status {
+    padding: 10px 12px;
+    border-radius: 6px;
+    margin: 10px 0;
+  }
+  .banner, .note { background: var(--warn-bg); color: var(--warn); }
+  .status { background: #e7f5f0; min-height: 1.2em; }
+  .status.error { background: var(--bad-bg); color: var(--bad); }
+  .status.ok { background: #e7f5f0; color: var(--green-ink); }
+  .stop-title { font-size: 34px; margin: 0; line-height: 1.1; }
+  .meta { color: var(--muted); margin: 4px 0 0; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .card.parked { background: #f6f4ef; color: var(--muted); }
+  .card.tie { border-color: var(--warn); }
+  .card h3 { margin: 0 0 4px; font-size: 22px; }
+  .card .num {
+    display: inline-block;
+    min-width: 1.6em;
+    text-align: center;
+    background: var(--ink);
+    color: white;
+    border-radius: 4px;
+    margin-right: 6px;
+    font-size: 18px;
+  }
+  .card .check { font-weight: 650; margin: 8px 0; }
+  .card.parked .check { color: var(--bad); }
+  svg { width: 100%; height: 120px; background: #f7f3ea; border-radius: 4px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  label.check { display: flex; gap: 8px; align-items: center; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.done td { color: var(--muted); text-decoration: line-through; }
+  tr.on td { background: #e7f5f0; }
+  tr.button { cursor: pointer; }
+  select {
+    width: 100%;
+    font: inherit;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: white;
+  }
+  .small { font-size: 13px; color: var(--muted); }
+  a { color: var(--green-ink); }
+  details { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  summary { cursor: pointer; font-weight: 650; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Field book</h1>
+  <p id="subtitle">Four cards, penciled 1 to 4. The pencil is the name. This page says what each number is.</p>
+</header>
+<main id="app"></main>
+<script id="manifest" type="application/json">null</script>
+<script>
+const SVGNS = "http://www.w3.org/2000/svg";
+const embedded = JSON.parse(document.getElementById("manifest").textContent || "null");
+let manifest = embedded;
+let cards = null;
+let progress = { flown: {}, controller_round: null, verified: {} };
+let rounds = [];
+let selected = null;
+let status = { kind: "", text: "" };
+let plan = null;
+let slots = null;
+let busy = false;
+let replaceHome = false;
+let allowUnflown = false;
+
+function hours(min) {
+  const total = Math.round(min);
+  return Math.floor(total / 60) + " h " + (total % 60) + " min";
+}
+function flown(name) {
+  return !!(progress.flown && progress.flown[name]);
+}
+function currentId() {
+  for (const round of rounds) {
+    if (round.flights.some(flight => !flown(flight.name))) return round.id;
+  }
+  return rounds.length ? rounds[rounds.length - 1].id : null;
+}
+function roundById(id) {
+  return rounds.find(round => round.id === id) || null;
+}
+function ties(flights) {
+  const counts = {};
+  flights.forEach(flight => { counts[flight.points] = (counts[flight.points] || 0) + 1; });
+  return counts;
+}
+function el(tag, attrs, children) {
+  const node = document.createElement(tag);
+  Object.entries(attrs || {}).forEach(([key, value]) => {
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+    else if (value !== null && value !== undefined) node.setAttribute(key, value);
+  });
+  (children || []).forEach(child => {
+    if (child === null || child === undefined || child === false) return;
+    node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+  });
+  return node;
+}
+function drawSketch(sketch) {
+  const svg = document.createElementNS(SVGNS, "svg");
+  svg.setAttribute("viewBox", "0 0 160 100");
+  if (!sketch || sketch.length < 2) return svg;
+  const lats = sketch.map(point => point[0]);
+  const lons = sketch.map(point => point[1]);
+  const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+  const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+  const pad = 10;
+  const width = 160 - pad * 2, height = 100 - pad * 2;
+  const spanLon = Math.max(maxLon - minLon, 1e-8);
+  const spanLat = Math.max(maxLat - minLat, 1e-8);
+  const scale = Math.min(width / spanLon, height / spanLat);
+  const ox = pad + (width - spanLon * scale) / 2;
+  const oy = pad + (height - spanLat * scale) / 2;
+  const xy = point => [
+    ox + (point[1] - minLon) * scale,
+    oy + (maxLat - point[0]) * scale
+  ];
+  const d = sketch.map((point, index) => {
+    const [x, y] = xy(point);
+    return (index ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1);
+  }).join(" ");
+  const path = document.createElementNS(SVGNS, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "#0f6e56");
+  path.setAttribute("stroke-width", "2.5");
+  path.setAttribute("stroke-linejoin", "round");
+  svg.appendChild(path);
+  const [x, y] = xy(sketch[0]);
+  const dot = document.createElementNS(SVGNS, "circle");
+  dot.setAttribute("cx", x);
+  dot.setAttribute("cy", y);
+  dot.setAttribute("r", "4");
+  dot.setAttribute("fill", "#c4552a");
+  svg.appendChild(dot);
+  return svg;
+}
+function workCount() {
+  return cards && cards.cards && cards.cards.length ? cards.cards.length : (manifest && manifest.work_cards) || 4;
+}
+function summaryText(round) {
+  const count = workCount();
+  const lines = [round.name + "  " + round.lat.toFixed(6) + ", " + round.lon.toFixed(6)];
+  round.flights.forEach((flight, index) => {
+    lines.push("Card " + (index + 1) + ": " + flight.name + ", " + flight.points + " points, " + flight.minutes + " min. Fly this.");
+  });
+  for (let card = round.flights.length + 1; card <= count; card++) {
+    lines.push("Card " + card + ": PARKED, 8 points. Do not fly.");
+  }
+  return lines.join("\n");
+}
+
+function withJob(path) {
+  const job = new URLSearchParams(location.search).get("job");
+  if (!job) return path;
+  const join = path.indexOf("?") >= 0 ? "&" : "?";
+  return path + join + "job=" + encodeURIComponent(job);
+}
+async function api(path, body) {
+  const response = await fetch(withJob(path), body ? {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  } : undefined);
+  const data = await response.json();
+  if (!response.ok && data && !data.error) throw new Error("Request failed.");
+  return data;
+}
+
+async function refresh(keepStatus) {
+  try {
+    const data = await api("/api/state");
+    if (!data.ok) throw new Error(data.error || "No book.");
+    manifest = data.manifest;
+    cards = data.cards;
+    progress = data.progress || progress;
+    rounds = data.rounds || [];
+    if (!keepStatus) status = { kind: "ok", text: "Laptop book is running. Load will talk to the controller." };
+  } catch (error) {
+    if (!manifest) {
+      status = { kind: "error", text: "Open Field Book.bat so this page can load the job." };
+      render();
+      return;
+    }
+    rounds = clientRounds(manifest, workCount());
+    status = { kind: "", text: "Checklist only. Double-click Field Book.bat to copy onto the controller. Marks stay in this browser." };
+    const saved = localStorage.getItem("flypath-field-" + manifest.job);
+    if (saved) {
+      try { progress = JSON.parse(saved); } catch (ignore) { progress = progress; }
+    }
+  }
+  if (!selected || !roundById(selected)) selected = currentId();
+  render();
+}
+
+function clientRounds(book, count) {
+  const rounds = [];
+  book.stops.forEach(stop => {
+    for (let start = 0; start < stop.flights.length; start += count) {
+      const chunk = stop.flights.slice(start, start + count);
+      const part = Math.floor(start / count) + 1;
+      const parts = Math.ceil(stop.flights.length / count);
+      rounds.push({
+        id: parts === 1 ? stop.id : stop.id + "-" + part,
+        part, parts,
+        name: stop.name,
+        lat: stop.lat, lon: stop.lon,
+        ground_m: stop.ground_m,
+        note: stop.note || "",
+        drive_m: part === 1 ? (stop.drive_m || 0) : 0,
+        parked: stop.parked,
+        flights: chunk
+      });
+    }
+  });
+  return rounds;
+}
+
+async function mark(name, on) {
+  progress.flown = progress.flown || {};
+  if (on) progress.flown[name] = new Date().toISOString();
+  else delete progress.flown[name];
+  if (manifest) localStorage.setItem("flypath-field-" + manifest.job, JSON.stringify(progress));
+  try {
+    const data = await api("/api/flown", { name, flown: on });
+    if (data.ok) progress = data.progress;
+  } catch (error) { /* checklist still saved in this browser */ }
+  render();
+}
+
+async function readController() {
+  busy = true;
+  status = { kind: "", text: "Reading the controller. Leave it plugged in and unlocked." };
+  render();
+  try {
+    const data = await api("/api/slots");
+    if (!data.ok) throw new Error(data.error || "Could not read the controller.");
+    slots = data.slots || [];
+    status = { kind: "ok", text: "Match each pencil to the point count on that card, then lock them." };
+  } catch (error) {
+    status = { kind: "error", text: error.message };
+  }
+  busy = false;
+  render();
+}
+
+async function lockCards() {
+  const picks = [];
+  const used = new Set();
+  for (let number = 1; number <= 4; number++) {
+    const box = document.getElementById("card-" + number);
+    if (!box || !box.value) {
+      status = { kind: "error", text: "Choose a folder for card " + number + "." };
+      render();
+      return;
+    }
+    if (used.has(box.value)) {
+      status = { kind: "error", text: "Two pencils cannot share one folder." };
+      render();
+      return;
+    }
+    used.add(box.value);
+    const slot = (slots || []).find(item => item.uuid === box.value);
+    picks.push({
+      card: number,
+      uuid: box.value,
+      replace_home: !!(slot && slot.protected && replaceHome)
+    });
+  }
+  busy = true;
+  status = { kind: "", text: "Reading the cards again and locking 1 to 4." };
+  render();
+  try {
+    const data = await api("/api/calibrate", { cards: picks });
+    if (!data.ok) throw new Error(data.error || "Lock failed.");
+    cards = data.cards;
+    busy = false;
+    status = { kind: "ok", text: "Locked. Pencil those four cards 1, 2, 3, and 4, and do not rename them." };
+    await refresh(true);
+  } catch (error) {
+    status = { kind: "error", text: error.message };
+    busy = false;
+    render();
+  }
+}
+
+async function loadRound(commit) {
+  const round = roundById(selected);
+  if (!round) return;
+  busy = true;
+  status = {
+    kind: "",
+    text: commit
+      ? "Copying. If Windows asks Copy and Replace, or to delete a file, click Yes. This page waits."
+      : "Checking what is on the controller."
+  };
+  plan = null;
+  render();
+  try {
+    const data = await api("/api/load", {
+      round_id: round.id,
+      commit: !!commit,
+      allow_unflown: allowUnflown
+    });
+    if (!data.ok) {
+      plan = data.plan || plan;
+      status = { kind: "error", text: data.error || "Load failed. Do not fly." };
+    } else if (!data.commit) {
+      plan = data.plan;
+      status = { kind: "", text: "Nothing copied yet. Read this, then confirm." };
+    } else {
+      plan = null;
+      busy = false;
+      status = { kind: "ok", text: "Checked. The files that came back off the controller match. Unplug, close DJI Fly, and open it again. The pencils still say 1, 2, 3, and 4." };
+      await refresh(true);
+      return;
+    }
+  } catch (error) {
+    status = { kind: "error", text: error.message };
+  }
+  busy = false;
+  render();
+}
+
+function render() {
+  const app = document.getElementById("app");
+  app.replaceChildren();
+  if (!manifest) {
+    app.appendChild(el("div", { class: "status error" }, [status.text || "No job loaded."]));
+    return;
+  }
+  document.getElementById("title").textContent = manifest.title + " field book";
+  let airLeft = 0;
+  manifest.stops.forEach(stop => stop.flights.forEach(flight => {
+    if (!flown(flight.name)) airLeft += flight.seconds;
+  }));
+  airLeft /= 60;
+  document.getElementById("subtitle").textContent =
+    manifest.flights + " flights, " + manifest.stops.length + " pads, " +
+    hours(manifest.air_minutes) + " in the air. " + hours(airLeft) + " still to fly. Battery changes are extra.";
+
+  if (!cards || !cards.cards || !cards.cards.length) {
+    app.appendChild(el("div", { class: "banner" }, [
+      "Nothing of this job is on the controller. Add 4 new cards at home, pencil them 1, 2, 3, and 4, then lock them below. Leave the home missions where they are."
+    ]));
+  }
+  if (status.text) app.appendChild(el("div", { class: "status " + (status.kind || "") }, [status.text]));
+
+  const round = roundById(selected) || rounds[0];
+  if (round) app.appendChild(renderRound(round));
+  app.appendChild(el("h2", {}, ["The day, south to north"]));
+  app.appendChild(renderDay());
+  app.appendChild(el("h2", {}, ["Truck"]));
+  app.appendChild(renderTruck());
+  app.appendChild(el("h2", {}, ["Lock the four cards"]));
+  app.appendChild(renderLock());
+}
+
+function renderRound(round) {
+  const wrap = el("section");
+  const index = rounds.findIndex(item => item.id === round.id) + 1;
+  const ground = round.ground_m == null ? "" : " Ground " + round.ground_m + " m.";
+  wrap.appendChild(el("p", { class: "meta" }, [
+    "Stop " + index + " of " + rounds.length +
+    (round.drive_m ? ". About " + round.drive_m + " m from the previous pad." : ". Start here.")
+  ]));
+  wrap.appendChild(el("h2", { class: "stop-title" }, [round.name]));
+  wrap.appendChild(el("p", { class: "meta" }, [
+    round.lat.toFixed(6) + ", " + round.lon.toFixed(6) + "." + ground + " Take off here. A different spot makes the heights wrong."
+  ]));
+  wrap.appendChild(el("p", {}, [
+    el("a", { href: "https://maps.google.com/?q=" + round.lat + "," + round.lon, target: "_blank" }, ["Open this pad in Maps"])
+  ]));
+  if (round.note) wrap.appendChild(el("div", { class: "note" }, [round.note]));
+  const count = ties(round.flights);
+  const grid = el("div", { class: "grid" });
+  const verified = (progress.verified && progress.controller_round === round.id) ? progress.verified : null;
+  round.flights.forEach((flight, index) => {
+    const tie = count[flight.points] > 1;
+    const card = el("article", { class: "card" + (tie ? " tie" : "") });
+    card.appendChild(el("h3", {}, [el("span", { class: "num" }, [String(index + 1)]), flight.name]));
+    card.appendChild(drawSketch(flight.sketch));
+    card.appendChild(el("p", { class: "check" }, [
+      "Before GO, this card must show " + flight.points + " points."
+    ]));
+    if (tie) {
+      card.appendChild(el("p", { class: "check" }, [
+        "Another card on this stop has the same point count. Trust the pencil number, then the shape."
+      ]));
+    }
+    const bits = [
+      flight.minutes + " min",
+      flight.photos + " photos",
+      flight.km + " km",
+      "max " + flight.max_m + " m"
+    ];
+    if (flight.minutes >= 20) bits.push("long flight, keep a reserve");
+    if (flight.max_m >= 115) bits.push("near the 120 m cap");
+    card.appendChild(el("p", { class: "small" }, [bits.join(" · ")]));
+    const checked = flown(flight.name);
+    const box = el("input", { type: "checkbox" });
+    box.checked = checked;
+    box.addEventListener("change", () => mark(flight.name, box.checked));
+    card.appendChild(el("label", { class: "check" }, [box, checked ? "Flown" : "Mark flown when it lands"]));
+    if (verified && verified[String(index + 1)] && verified[String(index + 1)].label === flight.name) {
+      card.appendChild(el("p", { class: "small" }, ["On the controller and checked."]));
+    }
+    grid.appendChild(card);
+  });
+  const parkedPoints = (round.parked && round.parked.points) || 8;
+  for (let number = round.flights.length + 1; number <= workCount(); number++) {
+    const card = el("article", { class: "card parked" });
+    card.appendChild(el("h3", {}, [el("span", { class: "num" }, [String(number)]), "Do not fly"]));
+    card.appendChild(el("p", { class: "check" }, [
+      "This card must show " + parkedPoints + " points. It climbs to 40 m above this pad and comes home. It is not a survey."
+    ]));
+    grid.appendChild(card);
+  }
+  wrap.appendChild(grid);
+  const row = el("div", { class: "row" });
+  const load = el("button", { onclick: () => loadRound(false) }, ["Load this stop"]);
+  load.disabled = busy;
+  row.appendChild(load);
+  const copy = el("button", { class: "secondary", onclick: async () => {
+    try {
+      await navigator.clipboard.writeText(summaryText(round));
+      status = { kind: "ok", text: "Copied. Paste it into a note on your phone." };
+    } catch (error) {
+      status = { kind: "error", text: "Could not copy. The stop is still on this page." };
+    }
+    render();
+  } }, ["Copy this stop as text"]);
+  row.appendChild(copy);
+  wrap.appendChild(row);
+  wrap.appendChild(el("p", { class: "small" }, [
+    "Camera 50 MP, 4:3. Return to home 50 m, Preset. Dynamic Home Point off. A lost link comes home. One flight, one battery."
+  ]));
+  if (plan) wrap.appendChild(renderPlan());
+  return wrap;
+}
+
+function renderPlan() {
+  const box = el("div", { class: "card" });
+  box.appendChild(el("h3", {}, ["This will replace the work cards"]));
+  const table = el("table");
+  plan.forEach(item => {
+    const now = item.now_points ? (item.now_author || "untitled") + ", " + item.now_points + " points" : "empty";
+    table.appendChild(el("tr", {}, [
+      el("td", {}, ["Card " + item.card]),
+      el("td", {}, [item.already ? item.put + " is already on this card" : "Now " + now]),
+      el("td", {}, ["Becomes " + item.put + ", " + item.points + " points"])
+    ]));
+  });
+  box.appendChild(table);
+  if ((plan || []).some(item => item.now_author && item.now_author.indexOf("home") >= 0)) {
+    box.appendChild(el("p", { class: "note" }, ["One of these cards still looks like a home mission. Confirm that is a work card you meant to reuse."]));
+  }
+  const row = el("div", { class: "row" });
+  const allow = el("input", { type: "checkbox" });
+  allow.checked = allowUnflown;
+  allow.addEventListener("change", () => { allowUnflown = allow.checked; });
+  row.appendChild(el("label", { class: "check" }, [allow, "Earlier stops are not all marked flown. Replace the cards anyway."]));
+  box.appendChild(row);
+  const yes = el("button", { class: "warn", onclick: () => loadRound(true) }, ["Yes, replace those cards"]);
+  yes.disabled = busy;
+  box.appendChild(yes);
+  box.appendChild(el("p", { class: "small" }, ["The page reads the file back and checks it. A copy that does not match is not loaded."]));
+  return box;
+}
+
+function renderDay() {
+  const table = el("table");
+  table.appendChild(el("tr", {}, [
+    el("th", {}, ["Stop"]),
+    el("th", {}, ["Flights"]),
+    el("th", {}, ["Air"])
+  ]));
+  rounds.forEach(round => {
+    const minutes = round.flights.reduce((sum, flight) => sum + flight.minutes, 0);
+    const done = round.flights.every(flight => flown(flight.name));
+    const names = round.flights.map(flight => flight.name).join(", ");
+    const row = el("tr", {
+      class: "button" + (done ? " done" : "") + (round.id === selected ? " on" : ""),
+      onclick: () => { selected = round.id; plan = null; render(); }
+    }, [
+      el("td", {}, [round.name + (round.parts > 1 ? " (" + round.part + " of " + round.parts + ")" : "")]),
+      el("td", {}, [names]),
+      el("td", {}, [minutes.toFixed(1) + " min"])
+    ]);
+    table.appendChild(row);
+  });
+  return table;
+}
+
+function renderTruck() {
+  const box = el("details");
+  box.appendChild(el("summary", {}, ["Batteries, power, and signal"]));
+  [
+    "Four batteries. This stop tells you how many flights, and each flight takes one battery.",
+    "Land, swap, and set the hot battery in the shade. Put a cool one on the charger. Do not charge a battery that just landed. Charge only between 5°C and 40°C.",
+    "The charger plugs into the inverter. The inverter runs off the 100 Ah lithium. That is a full day of these batteries, the laptop, and the Starlink Mini.",
+    "The controller stays on the USB power bank, including while you fly.",
+    "This page does not need the phone or Starlink. Use the tether or the Starlink Mini when you want the map link, or later when the photos come off the aircraft."
+  ].forEach(line => box.appendChild(el("p", {}, [line])));
+  return box;
+}
+
+function renderLock() {
+  const box = el("div");
+  const read = el("button", { class: "secondary", onclick: readController }, [busy ? "Working" : "Read controller"]);
+  read.disabled = busy;
+  box.appendChild(el("div", { class: "row" }, [read]));
+  box.appendChild(el("p", {}, [
+    "At home, with the aircraft in the air, save four short missions and pencil them 1, 2, 3, and 4. Give them different lengths so they can be told apart: card 1 is 2 points, card 2 is 4, card 3 is 5, card 4 is 6. Do not use 3 points. An old card is already 3. A few metres apart is enough. You are only creating the slot."
+  ]));
+  box.appendChild(el("p", {}, [
+    "Do this before the first load. After a load, several surveys show the same point count and the folders can no longer be told apart that way."
+  ]));
+  const home = el("input", { type: "checkbox" });
+  home.checked = replaceHome;
+  home.addEventListener("change", () => { replaceHome = home.checked; render(); });
+  box.appendChild(el("label", { class: "check" }, [
+    home,
+    "I mean to reuse a home card. The flown missions stay on the laptop either way. Leave this off if you added four new cards."
+  ]));
+  if (slots) {
+    for (let number = 1; number <= 4; number++) {
+      const select = el("select", { id: "card-" + number });
+      select.appendChild(el("option", { value: "" }, ["Card " + number]));
+      const wanted = { 1: 2, 2: 4, 3: 5, 4: 6 }[number];
+      slots.forEach(slot => {
+        const disabled = slot.protected && !replaceHome;
+        const label = (slot.empty ? "empty" : (slot.points + " points, " + (slot.name || "no name"))) +
+          (slot.protected ? " — home, leave it" : "") +
+          " — " + String(slot.uuid || "").slice(0, 8);
+        const option = el("option", { value: slot.uuid || "" }, [label]);
+        if (disabled) option.disabled = true;
+        if (!disabled && slot.points === wanted) option.selected = true;
+        select.appendChild(option);
+      });
+      box.appendChild(el("label", { class: "small" }, ["Pencil " + number]));
+      box.appendChild(select);
+    }
+    const save = el("button", { onclick: lockCards }, ["Lock cards 1 to 4"]);
+    save.disabled = busy;
+    box.appendChild(el("div", { class: "row" }, [save]));
+  }
+  if (cards && cards.cards) {
+    const line = cards.cards.map(card =>
+      "Card " + card.card + " is folder " + card.uuid.slice(0, 8) +
+      " (locked when it showed " + card.fingerprint_points + " points)"
+    ).join(". ");
+    box.appendChild(el("p", { class: "small" }, [line + ". Do not delete cards.json beside this book."]));
+  }
+  return box;
+}
+
+refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Splat viewer</title>
+<!--
+  Standalone viewer. RAD (?url=*.rad) is the default. An optional 3D Tiles
+  path (?tileset=tileset.json) uses 3d-tiles-renderer 0.5.4 and
+  3d-tiles-rendererjs-3dgs-plugin 0.3.1. Gaussian-Splat-Lite 1.6.2
+  (Apache-2.0) + Three.js 0.187.0, all from jsDelivr. No build step.
+
+  A single .rad streams with HTTP Range. Python 3.12's
+  `python3 -m http.server` ignores Range and the loader will refuse it.
+  Use splat/serve_rad.py instead. The same server sends CORS and the
+  .json / .glb MIME types a tileset needs. Tile GETs are whole-file.
+
+    python3 splat/serve_rad.py --directory splat
+    http://127.0.0.1:8767/viewer.html?url=scene.rad
+    http://127.0.0.1:8767/viewer.html?tileset=tiles/tileset.json&backend=webgl
+
+  Query:
+    url         http(s) or same-origin path of a .rad, .ply, or .spz
+    tileset     http(s) or same-origin path of a tileset.json
+                If both are set, tileset wins.
+    backend     webgpu (default) or webgl (force the WebGL2 backend)
+    budget      RadStreamScheduler splat budget (default 3000000)
+    east,north,up,yaw_deg
+                Optional local ENU offset in metres for ?url= only.
+                See placeInLocalEnu(). Do not pass absolute EPSG:2955
+                easting/northing. A georeferenced tileset carries its own
+                root transform; the camera recenters on those bounds.
+
+  WebGPU is requested first. WebGPURenderer falls back to WebGL2 when WebGPU
+  is missing; if init still throws, the page retries with forceWebGL.
+  On a machine with no GPU, pass backend=webgl. SwiftShader's WebGPU adapter
+  fails inside Gaussian-Splat-Lite (createBuffer mappedAtCreation).
+-->
+<script>
+  window.addEventListener("error", (event) => {
+    const el = document.getElementById("status");
+    const message = String(event.message || event.error || "error");
+    if (el) {
+      el.textContent = message;
+      el.classList.add("error");
+    }
+    document.body.dataset.state = "error";
+    document.title = "Splat viewer — error";
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    const message = reason && reason.message ? reason.message : String(reason);
+    const el = document.getElementById("status");
+    if (el) {
+      el.textContent = message;
+      el.classList.add("error");
+    }
+    document.body.dataset.state = "error";
+    document.title = "Splat viewer — error";
+  });
+</script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+    "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "gaussian-splat-lite": "https://cdn.jsdelivr.net/npm/gaussian-splat-lite@1.6.2/dist/gaussian-splat-lite.module.js",
+    "3d-tiles-renderer": "https://cdn.jsdelivr.net/npm/3d-tiles-renderer@0.5.4/build/index.js",
+    "3d-tiles-renderer/plugins": "https://cdn.jsdelivr.net/npm/3d-tiles-renderer@0.5.4/build/index.plugins.js",
+    "3d-tiles-rendererjs-3dgs-plugin": "https://cdn.jsdelivr.net/npm/3d-tiles-rendererjs-3dgs-plugin@0.3.1/dist/index.js"
+  }
+}
+</script>
+<style>
+  :root {
+    --ink: #1c2430;
+    --muted: #5c6775;
+    --line: #d7d1c6;
+    --paper: #f6f3ec;
+    --panel: #fffdf8;
+    --green: #0f6e56;
+    --bad: #8d2b2b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 15px/1.45 "Segoe UI", Calibri, sans-serif;
+    color: var(--ink);
+    background: #12171c;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    align-items: baseline;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+  #stage { position: relative; flex: 1; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #status {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    max-width: min(640px, calc(100% - 24px));
+    padding: 8px 10px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    font-size: 13px;
+    color: var(--ink);
+  }
+  #status.error { color: var(--bad); }
+  form {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  input[type="url"], input[type="text"] {
+    width: min(420px, 46vw);
+    font: inherit;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: white;
+  }
+  button, label.file {
+    font: inherit;
+    padding: 6px 10px;
+    border-radius: 4px;
+    border: 1px solid var(--green);
+    background: var(--green);
+    color: white;
+    cursor: pointer;
+  }
+  label.file { background: white; color: var(--ink); }
+  button.secondary { background: white; color: var(--ink); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Splat viewer</h1>
+    <p>Gaussian-Splat-Lite 1.6.2 · RAD by default · 3D Tiles with ?tileset=</p>
+  </div>
+  <form id="open">
+    <input id="url" type="text" name="url" placeholder="scene.rad, scene.ply, or tileset.json" autocomplete="off">
+    <button type="submit">Open URL</button>
+    <label class="file">Open file<input id="file" type="file" accept=".rad,.ply,.spz,.radc" hidden></label>
+  </form>
+</header>
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="status">Pass <code>?url=</code> or choose a file.</div>
+</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { WebGPURenderer } from "three/webgpu";
+import {
+  GaussianSplatRenderer,
+  RadStreamScheduler,
+  SplatMesh,
+} from "gaussian-splat-lite";
+
+const GSL_VERSION = "1.6.2";
+const TILES_RENDERER_VERSION = "0.5.4";
+const TILES_PLUGIN_VERSION = "0.3.1";
+// Bounds this far from the origin are an ECEF root transform, not a local model.
+const ECEF_CENTER_METRES = 10000;
+const params = new URLSearchParams(location.search);
+const statusEl = document.getElementById("status");
+const canvas = document.getElementById("view");
+const urlInput = document.getElementById("url");
+const resolution = new THREE.Vector2();
+
+let renderer;
+let scene;
+let camera;
+let controls;
+let splatRenderer;
+let streaming = null;
+let mesh = null;
+let tiles = null;
+let backendLabel = "";
+
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle("error", !!isError);
+  document.body.dataset.state = isError ? "error" : "ready";
+  document.title = isError ? "Splat viewer — error" : "Splat viewer — " + text;
+}
+
+window.addEventListener("error", (event) => {
+  setStatus(String(event.message || event.error || "error"), true);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  const reason = event.reason;
+  setStatus(reason && reason.message ? reason.message : String(reason), true);
+});
+
+function backendName(active) {
+  const b = active && active.backend;
+  if (b && (b.isWebGPUBackend || /webgpu/i.test(b.constructor?.name || ""))) return "WebGPU";
+  return "WebGL2";
+}
+
+async function createRenderer(forceWebGL) {
+  const created = new WebGPURenderer({ canvas, antialias: false, forceWebGL });
+  await created.init();
+  created.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const size = stageSize();
+  created.setSize(size.width, size.height, false);
+  return created;
+}
+
+function stageSize() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  return {
+    width: Math.max(1, Math.floor(rect.width)),
+    height: Math.max(1, Math.floor(rect.height)),
+  };
+}
+
+/**
+ * TODO: drape a georeferenced Kaslo splat on BC LiDAR (EPSG:2955 / UTM 11N).
+ *
+ * Gaussian-Splat-Lite does not reproject. SplatMesh.md says to keep the
+ * model's own coordinates small and put the large offset on the mesh
+ * transform; precision already lost in the file cannot be restored. RAD
+ * LOD stores the object-to-camera matrix in float64 so a large translation
+ * survives the sort, but Three.js Matrix4 elements are float32. Absolute
+ * UTM coordinates (Kaslo eastings ~5e5 m, northings ~5.5e6 m) quantize to
+ * roughly a metre at that magnitude, which is coarser than a splat. Reduce
+ * them by a local origin first — a surveyed point, or the LiDAR tile origin —
+ * and pass the residual here as east/north/up metres.
+ *
+ * `target` is streaming.group for a .rad, or the SplatMesh for a .ply/.spz.
+ * The matrix is the training-frame → local ENU pose (X east, Y up, Z south
+ * in this Three.js scene). gsplat files that are +Y down / +Z forward can
+ * take the extra flip SplatMesh.md documents:
+ *   quaternion.set(1, 0, 0, 0)
+ * Apply that inside `rotation`, do not bake it into the .rad. This page
+ * does not load a DEM, Cesium, or an ECEF globe.
+ */
+function placeInLocalEnu(target, { east = 0, north = 0, up = 0, yawDeg = 0 } = {}) {
+  const huge = Math.max(Math.abs(east), Math.abs(north), Math.abs(up));
+  if (huge > 20000) {
+    console.warn(
+      "placeInLocalEnu: offset is " + huge.toFixed(0) +
+      " m. Reduce absolute EPSG:2955 coordinates by a local origin before placing.",
+    );
+  }
+  const rotation = new THREE.Quaternion().setFromAxisAngle(
+    new THREE.Vector3(0, 1, 0),
+    THREE.MathUtils.degToRad(yawDeg),
+  );
+  const position = new THREE.Vector3(east, up, -north);
+  if (target.isObject3D && target.matrix) {
+    target.matrix.compose(position, rotation, new THREE.Vector3(1, 1, 1));
+    target.matrixAutoUpdate = false;
+    target.matrixWorldNeedsUpdate = true;
+  }
+  return { position, rotation };
+}
+
+function enuFromQuery() {
+  const keys = ["east", "north", "up", "yaw_deg"];
+  if (!keys.some((key) => params.has(key))) return null;
+  return {
+    east: Number(params.get("east") || 0),
+    north: Number(params.get("north") || 0),
+    up: Number(params.get("up") || 0),
+    yawDeg: Number(params.get("yaw_deg") || 0),
+  };
+}
+
+function frameBox(box) {
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(size.length() * 0.5, 0.05);
+  const fov = camera.fov * Math.PI / 180;
+  const dist = radius / Math.sin(fov / 2);
+  camera.near = Math.max(radius / 1000, 1e-4);
+  camera.far = Math.max(dist * 50, 100);
+  camera.position.copy(center).add(new THREE.Vector3(radius * 0.35, radius * 0.4, dist * 0.9));
+  camera.lookAt(center);
+  camera.updateProjectionMatrix();
+  controls.target.copy(center);
+  controls.update();
+}
+
+function disposeLoaded() {
+  if (streaming) {
+    streaming.dispose();
+    streaming.group.removeFromParent();
+    streaming = null;
+  }
+  if (mesh) {
+    mesh.removeFromParent();
+    mesh.dispose();
+    mesh = null;
+  }
+  if (tiles) {
+    tiles.dispose();
+    tiles = null;
+  }
+}
+
+function frameSphere(sphere) {
+  const radius = Math.max(sphere.radius, 0.05);
+  const center = sphere.center;
+  const fov = camera.fov * Math.PI / 180;
+  const dist = radius / Math.sin(fov / 2);
+  camera.near = Math.max(radius / 1000, 1e-4);
+  camera.far = Math.max(dist * 50, radius * 20, 10);
+  const offset = new THREE.Vector3();
+  if (center.length() > ECEF_CENTER_METRES) {
+    // World axes are ECEF. Step in the local east/north/up frame so the
+    // camera sits beside the model instead of along the planetary Z axis.
+    const up = center.clone().normalize();
+    const east = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 0, 1), up);
+    if (east.lengthSq() < 1e-8) east.set(1, 0, 0);
+    east.normalize();
+    const north = new THREE.Vector3().crossVectors(up, east).normalize();
+    offset
+      .addScaledVector(east, dist * 0.7)
+      .addScaledVector(north, dist * 0.15)
+      .addScaledVector(up, dist * 0.42);
+  } else {
+    offset.set(radius * 0.35, radius * 0.45, dist * 0.85);
+  }
+  camera.position.copy(center).add(offset);
+  camera.lookAt(center);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld(true);
+  controls.target.copy(center);
+  controls.update();
+}
+
+function tilesSplatCount(tilesRenderer) {
+  let splats = 0;
+  tilesRenderer.visibleTiles.forEach((tile) => {
+    const sceneObject = tile.engineData && tile.engineData.scene;
+    if (!sceneObject) return;
+    sceneObject.traverse((obj) => {
+      if (obj.name === "GaussianSplatTileMesh" && typeof obj.numSplats === "number") {
+        splats += obj.numSplats;
+      }
+    });
+  });
+  return splats;
+}
+
+function errorText(error, fallback) {
+  if (error && error.message) return error.message;
+  if (error) return String(error);
+  return fallback;
+}
+
+async function showTileset(url) {
+  disposeLoaded();
+  document.body.dataset.mode = "tiles";
+  setStatus("Loading tileset " + url + " …");
+
+  const [{ TilesRenderer }, { TilesFadePlugin }, { GaussianSplatPlugin }] = await Promise.all([
+    import("3d-tiles-renderer"),
+    import("3d-tiles-renderer/plugins"),
+    import("3d-tiles-rendererjs-3dgs-plugin"),
+  ]);
+
+  const tilesRenderer = new TilesRenderer(url);
+  tilesRenderer.setCamera(camera);
+  tilesRenderer.setResolution(camera, renderer.getSize(resolution));
+  // Fade plugin first, then the splat plugin, matching the plugin quick start.
+  // The splat plugin reads the fade uniforms and keeps its own mesh opacity.
+  tilesRenderer.registerPlugin(new TilesFadePlugin());
+  tilesRenderer.registerPlugin(new GaussianSplatPlugin());
+  scene.add(tilesRenderer.group);
+  tiles = tilesRenderer;
+
+  let failed = null;
+  tilesRenderer.addEventListener("load-error", (event) => {
+    const text = errorText(event.error, "tileset load error") + (event.url ? " · " + event.url : "");
+    failed = new Error(text);
+    setStatus(text, true);
+  });
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish(failed || new Error("Timed out loading tileset.json")), 30000);
+    const poll = setInterval(() => {
+      if (failed && !tilesRenderer.root) finish(failed);
+    }, 100);
+    function finish(error) {
+      clearTimeout(timer);
+      clearInterval(poll);
+      tilesRenderer.removeEventListener("load-root-tileset", onRoot);
+      if (error) reject(error);
+      else resolve();
+    }
+    function onRoot() {
+      finish(null);
+    }
+    tilesRenderer.addEventListener("load-root-tileset", onRoot);
+  });
+  if (failed && !tilesRenderer.root) throw failed;
+
+  const sphere = new THREE.Sphere();
+  if (tilesRenderer.getBoundingSphere(sphere)) {
+    tilesRenderer.group.updateWorldMatrix(true, false);
+    sphere.applyMatrix4(tilesRenderer.group.matrixWorld);
+    // ECEF tiles sit millions of metres from the origin. Move the camera onto
+    // the bounds; leaving it at the scene origin makes the model invisible.
+    // A local tileset is framed the same way.
+    frameSphere(sphere);
+    const ecef = sphere.center.length() > ECEF_CENTER_METRES;
+    document.body.dataset.placement = ecef ? "ecef" : "local";
+    document.body.dataset.frameX = sphere.center.x.toFixed(2);
+    document.body.dataset.frameY = sphere.center.y.toFixed(2);
+    document.body.dataset.frameZ = sphere.center.z.toFixed(2);
+  }
+
+  const started = performance.now();
+  let steady = 0;
+  while (performance.now() - started < 45000) {
+    if (tiles !== tilesRenderer) return;
+    if (failed) throw failed;
+    await new Promise((r) => setTimeout(r, 150));
+    const splats = tilesSplatCount(tilesRenderer);
+    const stats = tilesRenderer.stats;
+    const idle = stats.downloading === 0 && stats.parsing === 0 && stats.queued === 0;
+    if (splats > 0 && stats.loaded > 0 && idle) {
+      steady += 1;
+      if (steady >= 4) {
+        const where = document.body.dataset.placement || "local";
+        setStatus(
+          backendLabel + " · 3D Tiles · tiles loaded " + stats.loaded.toLocaleString() +
+          " · activeSplats " + splats.toLocaleString() +
+          " · " + where +
+          " · gaussian-splat-lite@" + GSL_VERSION +
+          " · 3d-tiles-renderer@" + TILES_RENDERER_VERSION +
+          " · plugin@" + TILES_PLUGIN_VERSION,
+        );
+        document.body.dataset.tiles = String(stats.loaded);
+        document.body.dataset.splats = String(splats);
+        document.body.dataset.state = "loaded";
+        return;
+      }
+    } else {
+      steady = 0;
+    }
+  }
+  throw new Error("Timed out waiting for 3D Tiles content");
+}
+
+async function show(source) {
+  disposeLoaded();
+  const label = source.url || source.fileName || "file";
+  const ext = (source.ext || "").toLowerCase();
+  setStatus("Loading " + label + " …");
+
+  document.body.dataset.mode = ext || "";
+
+  if (ext === "rad") {
+    const budget = Number(params.get("budget") || 3_000_000);
+    streaming = new RadStreamScheduler({
+      splatBudget: budget,
+      fadeDurationMs: 200,
+      onError(error) {
+        const message = error && error.message ? error.message : String(error);
+        setStatus(message, true);
+      },
+    });
+    scene.add(streaming.group);
+    streaming.setCamera(camera);
+    streaming.setResolutionFromRenderer(camera, renderer);
+    const enu = enuFromQuery();
+    if (enu) placeInLocalEnu(streaming.group, enu);
+    const sourceId = await streaming.addSource(
+      source.file ? { file: source.file } : { url: source.url },
+    );
+    // addSource resolves on metadata. Keep rendering while the first page arrives.
+    await streaming.firstRenderable;
+    const box = streaming.getBoundingBox();
+    box.applyMatrix4(streaming.group.matrixWorld);
+    frameBox(box);
+    const visible = streaming.stats.visibleSplats;
+    setStatus(
+      backendLabel + " · RAD · " + visible.toLocaleString() + " splats visible · " + label +
+      " · source " + sourceId + " · gaussian-splat-lite@" + GSL_VERSION,
+    );
+    document.body.dataset.state = "loaded";
+    return;
+  }
+
+  if (ext === "ply" || ext === "spz") {
+    mesh = new SplatMesh(source.file ? { file: source.file, fileName: source.fileName } : { url: source.url });
+    scene.add(mesh);
+    const enu = enuFromQuery();
+    if (enu) placeInLocalEnu(mesh, enu);
+    await mesh.initialized;
+    const box = mesh.getBoundingBox();
+    box.applyMatrix4(mesh.matrixWorld);
+    frameBox(box);
+    setStatus(
+      backendLabel + " · " + ext.toUpperCase() + " · " +
+      mesh.numSplats.toLocaleString() + " splats · " + label +
+      " · gaussian-splat-lite@" + GSL_VERSION,
+    );
+    document.body.dataset.state = "loaded";
+    return;
+  }
+
+  setStatus("Need a .rad, .ply, or .spz URL. Got " + (ext || "no extension") + ".", true);
+}
+
+async function main() {
+  const wantWebGL = (params.get("backend") || "").toLowerCase() === "webgl";
+  try {
+    renderer = await createRenderer(wantWebGL);
+  } catch (error) {
+    if (wantWebGL) throw error;
+    renderer = await createRenderer(true);
+  }
+  backendLabel = backendName(renderer);
+  document.body.dataset.backend = backendLabel;
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x12171c);
+  const size = stageSize();
+  camera = new THREE.PerspectiveCamera(55, size.width / size.height, 0.01, 1000);
+  camera.position.set(0, 0.4, 2.5);
+
+  controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.target.set(0, 0, 0);
+
+  splatRenderer = new GaussianSplatRenderer({ renderer });
+  scene.add(splatRenderer);
+
+  renderer.setAnimationLoop(() => {
+    if (streaming) streaming.update();
+    controls.update();
+    if (tiles) {
+      camera.updateMatrixWorld();
+      tiles.setResolution(camera, renderer.getSize(resolution));
+      tiles.update();
+    }
+    renderer.render(scene, camera);
+  });
+
+  window.addEventListener("resize", () => {
+    const next = stageSize();
+    camera.aspect = next.width / next.height;
+    camera.updateProjectionMatrix();
+    renderer.setSize(next.width, next.height, false);
+    if (streaming) streaming.setResolutionFromRenderer(camera, renderer);
+    if (tiles) tiles.setResolution(camera, renderer.getSize(resolution));
+  });
+
+  const tilesetUrl = params.get("tileset");
+  const initial = params.get("url");
+  if (tilesetUrl) {
+    urlInput.value = tilesetUrl;
+    const absolute = new URL(tilesetUrl, location.href);
+    await showTileset(absolute.href);
+  } else if (initial) {
+    urlInput.value = initial;
+    const absolute = new URL(initial, location.href);
+    const ext = absolute.pathname.split(".").pop();
+    await show({ url: absolute.href, ext });
+  }
+}
+
+document.getElementById("open").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const value = urlInput.value.trim();
+  if (!value) return;
+  const next = new URL(location.href);
+  next.searchParams.delete("url");
+  next.searchParams.delete("tileset");
+  let pathname = value;
+  try {
+    pathname = new URL(value, location.href).pathname;
+  } catch (error) {
+    pathname = value;
+  }
+  if (pathname.endsWith("tileset.json")) {
+    next.searchParams.set("tileset", value);
+  } else {
+    next.searchParams.set("url", value);
+  }
+  location.href = next.href;
+});
+
+document.getElementById("file").addEventListener("change", (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  const ext = file.name.split(".").pop();
+  show({ file, fileName: file.name, ext }).catch((error) => {
+    setStatus(error && error.message ? error.message : String(error), true);
+  });
+});
+
+main().catch((error) => {
+  setStatus(error && error.message ? error.message : String(error), true);
+});
+</script>
+</body>
+</html>
